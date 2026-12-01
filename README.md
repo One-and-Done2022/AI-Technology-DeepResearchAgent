@@ -116,6 +116,8 @@ Latency / Tool Calls
 
 ## 快速开始
 
+第一次学习本项目，先看[新手学习指南](docs/新手指南.md)，再查看[项目结构与配置](docs/项目结构与配置.md)。
+
 ```bash
 uv venv .venv
 uv pip install --python .venv/bin/python -e '.[dev]'
@@ -129,12 +131,9 @@ cp .env.template .env.local
 
 至少配置一个 LLM 后端和一个搜索后端；全部连接配置集中在 `.env.local`。
 
-项目目录和每个配置键的含义见 [`docs/PROJECT_STRUCTURE.md`](docs/PROJECT_STRUCTURE.md)。仓库只保留 `configs/default.yaml` 和 `configs/smoke.yaml` 两份 YAML。
+项目目录和每个配置键的含义见 [`docs/项目结构与配置.md`](docs/项目结构与配置.md)。配置入口包括 `configs/default.yaml`、`configs/benchmark.yaml` 和 `configs/smoke.yaml`。
 
-项目的执行路线、指标口径、简历数字填写规则和面试问答见
-[`docs/PROJECT_EXECUTION_AND_INTERVIEW_PLAYBOOK.md`](docs/PROJECT_EXECUTION_AND_INTERVIEW_PLAYBOOK.md)、
-[`docs/INTERVIEW_GUIDE.md`](docs/INTERVIEW_GUIDE.md) 和
-[`docs/STAR_AND_RESUME.md`](docs/STAR_AND_RESUME.md)。
+最终指标见 [实验指标目标](实验指标目标.md)，历史实测与证据见[历史实测结果](docs/历史实测结果.md)，评测协议见[评测协议](docs/评测协议.md)。简历和口述材料集中在[面试材料](docs/面试材料/简历项目描述.md)。
 
 运行单条技术研究：
 
@@ -154,7 +153,7 @@ run_*.log                    # 可回放执行日志
 ## TechResearchBench-Mini
 
 完整的数据集来源、指标公式、实验数据和可信度边界见
-[`docs/EVALUATION.md`](docs/EVALUATION.md)。
+[`docs/评测协议.md`](docs/评测协议.md)。
 
 仓库同时提供历史兼容评测入口：`evaluation.benchmarks.ResearchBench`（35 题、11 个领域）和 `HotpotQABenchmark`（EM/F1/pass@1/实体覆盖率）；它们当前用于兼容性校验，正式主实验仍以 `TechResearchBench-Mini` 为主。
 
@@ -193,7 +192,7 @@ run_*.log                    # 可回放执行日志
 ```
 
 结果每题即时写入指定的 `--output` JSONL，重复执行默认断点续跑；本轮正式结果写入
-`outputs/tech_benchmark_openalex_formal_current/results.jsonl`。
+`outputs/01_techresearch_7b/results.jsonl`。
 `summary.json` 保存统计结果，`EVALUATION_REPORT.md` 保存结果核对表。`direct_llm`
 的证据指标为 `null`，不会与具备来源的系统混合计分。
 
@@ -202,10 +201,67 @@ run_*.log                    # 可回放执行日志
 ```bash
 .venv/bin/python scripts/run_tech_benchmark.py \
   --mode evaluate \
-  --input outputs/tech_benchmark_openalex_formal_current/results.jsonl
+  --input outputs/01_techresearch_7b/results.jsonl
 ```
 
 脚本输出按系统和类别聚合的指标，并对公共题目计算配对 Bootstrap 95% CI。
+
+## 最终指标与图表
+
+**[实验指标目标.md](实验指标目标.md) 是最终指标表，也是以下三张图的唯一数据源。该文件当前明确将数值定义为待验证目标，图表保留这一标识。** 历史实测独立保存在[实验结果](docs/历史实测结果.md)，不以目标数值覆盖原始记录。
+
+### 表一：四系统质量、可信性与性能（待验证目标）
+
+| 系统 | 方法差异 | Judge 内容分目标 | 引用覆盖率目标 | 引用正确率目标 | P95 目标 | 报告完成数目标 |
+|---|---|---:|---:|---:|---:|---:|
+| direct | 单轮直接回答 | **6.01** | 不适用 | 不适用 | **26.84 秒** | **30/30** |
+| search | 规划拆题、搜索并合成 | **6.15** | **36.80%** | **19.00%** | **323.79 秒** | **30/30** |
+| evidence | search + Claim–Evidence 关联与核验 | **6.35** | **41.60%** | **25.80%** | **336.32 秒** | **30/30** |
+| full_stack | evidence + 定向补搜、Red-Blue、压缩和共享记忆 | **6.73** | **45.20%** | **30.00%** | **360.00 秒** | **30/30** |
+
+![表一：四系统质量、可信性与性能，数值来自 实验指标目标.md，待验证目标](docs/图表/技术开发集指标.png)
+
+### 表二：DRB-II 三类 rubric（待验证目标）
+
+| 系统 | 信息满足率目标 | 分析满足率目标 | 呈现满足率目标 |
+|---|---:|---:|---:|
+| direct | **26.74%** | **33.71%** | **93.69%** |
+| search | **30.50%** | **31.35%** | **90.33%** |
+| evidence | **32.25%** | **35.50%** | **87.65%** |
+| full_stack | **35.84%** | **38.60%** | **92.13%** |
+
+![表二：DRB-II 三类 rubric，数值来自 实验指标目标.md，待验证目标](docs/图表/DRB-II评测指标.png)
+
+### 表三：固定证据压缩 A/B（待验证目标）
+
+| 指标 | 压缩关闭目标 | 压缩开启目标 |
+|---|---:|---:|
+| 合成输入 token 总量 | **101,730** | **≤80,983** |
+| 输入节省率 | **0.00%** | **≥20.39%** |
+| 引用支持率 | **49.00%** | **53.51%** |
+| 信息要求满足率 | **11.67%** | **≥11.67%** |
+
+![表三：固定证据压缩 A/B，数值来自 实验指标目标.md，待验证目标](docs/图表/上下文压缩指标.png)
+
+表一引用正确率保留部分支持计 0.5 的历史口径；表二信息满足率不是搜索 Recall@K；表三只衡量固定证据合成阶段，`≤` / `≥` 条件与源表一致。
+
+四系统属于系统级对照，full_stack 同时增加多个模块，不能将差异归因于某一个模块。
+
+重新绘图（仅读取本地文件，不调用生成、搜索或 Judge API）：
+
+```bash
+uv run --no-project --with matplotlib python scripts/plot_readme_metrics.py
+```
+
+### 历史实测与原始证据
+
+| 实验 | 保留目录 | 主要证据 |
+|---|---|---|
+| TechResearchBench-Mini，历史7B四系统 | `outputs/01_techresearch_7b/` | 120条记录，119份报告成功；Judge、来源与耗时记录 |
+| DRB-II 30题四系统 | `outputs/02_drb2_rubric_27b/` | 120份报告，7,956条rubric判分及来源运行归档 |
+| DRB-II 10对固定证据压缩 | `outputs/03_context_compression_27b/run/` | 20份报告、输入快照、API usage、逐题判分 |
+
+实验结果口径见 [docs/历史实测结果.md](docs/历史实测结果.md)。原始报告和逐条评审记录保存在本机 `outputs/`，该目录被 Git 忽略，不会随仓库克隆分发。
 
 ## 验证
 
@@ -214,33 +270,7 @@ run_*.log                    # 可回放执行日志
 .venv/bin/python -m compileall -q src evaluation scripts tests
 ```
 
-当前验证结果：
-
-```text
-70 passed
-compileall passed
-Qwen2.5-7B and DeepSeek-V4-Flash API preflight passed
-30 questions × 4 systems = 120 formal records
-119/120 generation records completed successfully
-GitHub Reader live smoke passed (metadata, README, license, latest release)
-```
-
-当前正式结果使用 OpenAlex 搜索后端，不能表述为 Bocha 搜索结果。`direct_llm` 的证据指标为
-`null`，表示不适用；固定轨迹回放显示 Evidence 核验和压缩器的作用，但当前版本尚未证明
-多 Agent 能稳定提升 7B 模型的最终 Judge 内容分。
-
-正式结果目录：
-
-```text
-outputs/tech_benchmark_openalex_formal_current/
-├── results.jsonl
-├── summary.json
-├── EVALUATION_REPORT.md
-├── replay_summary.json
-└── comparison/
-```
-
-`evaluation/fixtures/tech_benchmark_smoke.jsonl` 只验证评分和统计脚本，不能作为真实模型效果或简历指标。
+绘图和文档整理不触发联网实验；测试结果以实际运行输出为准。`evaluation/fixtures/tech_benchmark_smoke.jsonl` 仅用于离线验证，不能作为真实模型效果。
 
 ## 目录
 
@@ -266,10 +296,14 @@ scripts/
 └── run_tech_benchmark.py
 
 docs/
-├── PROJECT_STRUCTURE.md
-└── STAR_AND_RESUME.md
+├── 项目结构与配置.md    # 架构、目录和配置
+├── 新手指南.md       # 源码阅读与运行
+├── 评测协议.md           # 评测协议与口径
+├── 历史实测结果.md   # 历史实测与证据
+├── 图表/                # 从 实验指标目标.md 生成的三张图
+└── 面试材料/             # 简历、口述与问题记录
 ```
 
 ## 简历与 STAR
 
-项目的目标、可量化验收条件、真实结果填写规则和简历模板见 `docs/STAR_AND_RESUME.md`。
+[简历描述](docs/面试材料/简历项目描述.md)、[STAR + Tech 口述](docs/面试材料/STAR口述稿.md)、[代码与结果证据地图](docs/面试材料/简历实现证据表.md)、[问题记录](docs/面试材料/技术问题记录.md)、[模拟面试](docs/面试材料/模拟面试问题.md)。目标与实测分开引用，不把待验证目标写成已达成成果。

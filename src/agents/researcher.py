@@ -456,7 +456,9 @@ class ResearcherAgent(BaseAgent):
             f"   You may call tools AT MOST {self.max_tool_calls} times total.",
             "4. If search results are too short, you may use 'browser' to read the full article (counts as 1 tool call).",
             "5. If calculations are needed, use 'calculator' or 'code_sandbox' (counts as 1 tool call).",
-            "6. Finally, summarize findings in Chinese. Include source URLs, distinguish facts from analysis, and report uncertainty.",
+            ("6. Finally, summarize findings in the language requested by the original research question. Include source URLs, distinguish facts from analysis, and report uncertainty."
+             if context.get('general_domain') else
+             "6. Finally, summarize findings in Chinese. Include source URLs, distinguish facts from analysis, and report uncertainty."),
             "7. DO NOT greet the user or ask clarifying questions — just execute immediately.",
             "8. IMPORTANT: Your query MUST directly address the task description.",
         ])

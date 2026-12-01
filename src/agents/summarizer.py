@@ -9,11 +9,19 @@
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
+import re
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from .base_agent import BaseAgent
-from ..evidence.extractor import EvidencePipeline
+from ..compressor import EvidencePreservingCompressor
+from ..evidence.extractor import EvidencePipeline, merge_source_records
+from ..evidence.schemas import Source
 from ..orchestrator.schemas import SubTask, AgentResult, AgentStatus, ResearchReport
 from ..utils.tracing import trace_agent
 
@@ -65,39 +73,79 @@ class SummarizerAgent(BaseAgent):
 
         # 构建 synthesis prompt
         sources = self._collect_sources(results)
+        normalized_results = self._remap_results(results, sources)
+        raw_context = "\n".join(str(result.output) for result in normalized_results)
+        compressed_context = ""
+        compression_metrics: dict[str, Any] = {}
+        if context.get("compressed_context"):
+            # The orchestrator's earlier compression used task-local source
+            # IDs. Recompute from the mapped text so S1 cannot mean two URLs.
+            ratio = float(context.get("compression_target_ratio", 0.65))
+            compression = EvidencePreservingCompressor().compress(
+                raw_context,
+                claims=[claim for result in normalized_results for claim in result.claims],
+                max_chars=max(1, int(len(raw_context) * ratio)),
+            )
+            compressed_context = compression.text
+            compression_metrics = compression.metrics()
         prompt = self._build_synthesis_prompt(
             query,
-            results,
+            normalized_results,
             sources,
-            compressed_context=context.get("compressed_context", ""),
+            compressed_context=compressed_context,
             memory_context=context.get("memory_context", []),
+            general_domain=bool(context.get("general_domain", False)),
         )
         messages = [
-            {"role": "system", "content": self._system_prompt()},
+            {"role": "system", "content": self._system_prompt(general_domain=bool(context.get("general_domain", False)))},
             {"role": "user", "content": prompt},
         ]
+        snapshot_dir = context.get("snapshot_dir")
+        if snapshot_dir:
+            self._write_snapshot(snapshot_dir, "synthesis_input.json", {
+                "query": query,
+                "sources": sources,
+                "raw_uncompressed_context": raw_context,
+                "compressed_context": compressed_context,
+                "compression_target_ratio": float(context.get("compression_target_ratio", 0.65)),
+                "evidence_verification_enabled": self.evidence_pipeline.verify,
+                "general_domain": bool(context.get("general_domain", False)),
+                "results": [
+                    {"task_id": result.task_id, "status": result.status.value,
+                     "output": str(result.output), "sources": result.sources,
+                     "claims": result.claims, "confidence": result.confidence}
+                    for result in normalized_results
+                ],
+                "messages": messages,
+            })
 
         try:
-            # 合成任务不需要工具调用，临时禁用 tools 避免模型进入 tool-calling 模式
-            old_tools = getattr(self.policy, "tools", None)
-            self.policy.tools = None
-            response = self.policy(messages)
-            self.policy.tools = old_tools
-        except RuntimeError as e:
+            response = await asyncio.to_thread(self._call_without_tools, messages)
+        except Exception as e:
+            if snapshot_dir:
+                self._write_snapshot(snapshot_dir, "synthesis_output.json", {"error": str(e), "usage": None})
             return AgentResult(
                 task_id=task.task_id,
                 status=AgentStatus.FAILED,
-                output=str(e),
+                output=f"Synthesis failed: {type(e).__name__}: {e}",
                 trajectory=[{"error": str(e)}],
                 token_usage=0,
                 confidence=0.0,
             )
 
         content = response.get("content", "") or ""
-        token_usage = len(content) // 3  # 简化估算
+        token_usage = int(response.get("usage", {}).get("total_tokens", len(content) // 3))
+        if snapshot_dir:
+            self._write_snapshot(snapshot_dir, "synthesis_output.json", {
+                "content": content, "usage": response.get("usage"), "error": None,
+            })
 
         # 解析报告内容，提取来源和置信度
         report = self._parse_report(query, content, results, sources)
+        report.runtime_metrics.update(compression_metrics)
+        report.runtime_metrics["synthesis_usage"] = response.get("usage")
+        report.runtime_metrics["synthesis_finish_reason"] = response.get("finish_reason")
+        report.runtime_metrics["synthesis_status"] = "completed" if content.strip() and response.get("finish_reason") != "length" else "incomplete"
 
         return AgentResult(
             task_id=task.task_id,
@@ -108,11 +156,34 @@ class SummarizerAgent(BaseAgent):
             confidence=report.confidence,
         )
 
-    def _system_prompt(self) -> str:
-        return (
+    def _call_without_tools(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+        # The experiment client keeps tools in task-local state and supports
+        # a request override. Use it without modifying any shared attributes.
+        if "tools" in inspect.signature(self.policy).parameters:
+            return self.policy(messages, tools=None)
+        old_tools = getattr(self.policy, "tools", None)
+        try:
+            self.policy.tools = None
+            return self.policy(messages)
+        finally:
+            self.policy.tools = old_tools
+
+    @staticmethod
+    def _write_snapshot(directory: str | Path, name: str, payload: dict[str, Any]) -> None:
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _system_prompt(self, general_domain: bool = False) -> str:
+        domain_instruction = (
+            "You are a research report synthesis assistant. Follow the user's domain, language, and requested structure. "
+            if general_domain else
             "You are the synthesis component of an AI technology intelligence system. "
             "Write a concise but complete Markdown report for AI, software systems, or open-source technology research. "
-            "Every factual or quantitative claim must cite one or more evidence catalog IDs such as [S1]. "
+        )
+        return (
+            domain_instruction
+            + "Every factual or quantitative claim must cite one or more evidence catalog IDs such as [S1]. "
             "Never create a source ID that is not in the catalog. Distinguish verified facts, analysis, and uncertainty. "
             "When evidence conflicts, describe the conflict instead of silently choosing a side. "
             "Report length must follow available evidence; do not pad the answer to a fixed length."
@@ -125,22 +196,11 @@ class SummarizerAgent(BaseAgent):
         sources: list[dict[str, Any]],
         compressed_context: str = "",
         memory_context: list[dict[str, Any]] | None = None,
+        general_domain: bool = False,
     ) -> str:
         """构建合成 prompt，按置信度降序排列结果。"""
-        sorted_results = sorted(results, key=lambda r: r.confidence, reverse=True)
-
-        parts = [
-            f"# Research Question\n{query}\n",
-            f"# Sub-task Results ({len(results)} total)\n",
-        ]
-        for i, r in enumerate(sorted_results, 1):
-            status_icon = "✓" if r.status == AgentStatus.SUCCESS else "✗"
-            parts.append(
-                f"## Result {i} [{status_icon}] (confidence: {r.confidence:.2f})\n"
-                f"Task: {r.task_id}\n"
-                f"Output:\n{r.output}\n"
-            )
-
+        sorted_results = sorted(self._remap_results(results, sources), key=lambda r: r.confidence, reverse=True)
+        parts = [f"# Research Question\n{query}\n"]
         if compressed_context:
             parts.append(
                 "\n# Compressed Evidence Context\n"
@@ -148,6 +208,15 @@ class SummarizerAgent(BaseAgent):
                 "Keep cited evidence and do not infer unsupported facts.\n"
                 f"{compressed_context}\n"
             )
+        else:
+            parts.append(f"# Sub-task Results ({len(results)} total)\n")
+            for i, r in enumerate(sorted_results, 1):
+                status_icon = "✓" if r.status == AgentStatus.SUCCESS else "✗"
+                parts.append(
+                    f"## Result {i} [{status_icon}] (confidence: {r.confidence:.2f})\n"
+                    f"Task: {r.task_id}\n"
+                    f"Output:\n{r.output}\n"
+                )
 
         if memory_context:
             parts.append("\n# Reusable Evidence Memory\n")
@@ -172,18 +241,56 @@ class SummarizerAgent(BaseAgent):
             "Recommendations must be explicitly labeled as analysis, not fact.\n"
             if self.evidence_pipeline.verify else ""
         )
+        structure_instruction = (
+            "2. Follow the scope, language, and structure requested in the research question.\n"
+            if general_domain else
+            "2. Use this structure: Executive Summary → Scope/As-of Date → Key Findings → Technical Comparison → Risks/Unknowns → Recommendation.\n"
+        )
         parts.append(
             "\n# Instructions\n"
             "1. Directly write the report; do not describe a future plan.\n"
-            "2. Use this structure: Executive Summary → Scope/As-of Date → Key Findings → Technical Comparison → Risks/Unknowns → Recommendation.\n"
-            "3. Put [S#] immediately after every factual, quantitative, version, performance, or ecosystem claim.\n"
-            "4. Use only evidence catalog IDs. If evidence is insufficient, explicitly write '证据不足'.\n"
+            + structure_instruction
+            + "3. Put [S#] immediately after every factual, quantitative, version, performance, or ecosystem claim.\n"
+            "4. Use only evidence catalog IDs. Explicitly state evidence insufficiency in the requested language.\n"
             "5. Explain source conflicts and avoid converting inference into fact.\n"
-            "6. For technology selection questions, include a comparison table.\n"
+            "6. Include a comparison table only when useful for the research question.\n"
             "7. End with a short confidence and limitations section.\n"
             + evidence_instruction
         )
         return "\n".join(parts)
+
+    @staticmethod
+    def _remap_results(results: list[AgentResult], sources: list[dict[str, Any]]) -> list[AgentResult]:
+        catalog = {str(source.get("url") or source.get("content_hash") or ""): source for source in sources}
+        remapped: list[AgentResult] = []
+        for result in results:
+            mapping: dict[str, str] = {}
+            mapped_sources: list[dict[str, Any]] = []
+            for source in result.sources:
+                target = catalog.get(str(source.get("url") or source.get("content_hash") or ""))
+                if target:
+                    mapping[str(source.get("source_id", "")).upper()] = target["source_id"]
+                    mapped_sources.append(dict(target))
+
+            def rewrite(text: str) -> str:
+                return re.sub(
+                    r"\[(S\d+)\]",
+                    lambda match: f"[{mapping[match.group(1).upper()]}]" if match.group(1).upper() in mapping else "[source unavailable]",
+                    text, flags=re.I,
+                )
+
+            claims = [
+                {**claim, "statement": rewrite(str(claim.get("statement", ""))),
+                 "citations": list(dict.fromkeys(mapping[sid.upper()] for sid in claim.get("citations", []) if sid.upper() in mapping)),
+                 "evidence": [
+                     {**span, "source_id": mapping[str(span.get("source_id", "")).upper()]}
+                     for span in claim.get("evidence", [])
+                     if str(span.get("source_id", "")).upper() in mapping
+                 ]}
+                for claim in result.claims
+            ]
+            remapped.append(replace(result, output=rewrite(str(result.output)), sources=mapped_sources, claims=claims))
+        return remapped
 
     def _parse_report(
         self,
@@ -226,16 +333,20 @@ class SummarizerAgent(BaseAgent):
     @staticmethod
     def _collect_sources(results: list[AgentResult]) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        positions: dict[str, int] = {}
         for result in results:
             if result.status != AgentStatus.SUCCESS:
                 continue
             for raw in result.sources:
                 source = dict(raw)
                 key = str(source.get("url") or source.get("content_hash") or "")
-                if not key or key in seen:
+                if not key:
                     continue
-                seen.add(key)
+                if key in positions:
+                    index = positions[key]
+                    candidates[index] = Source.from_dict(merge_source_records(candidates[index], source)).to_dict()
+                    continue
+                positions[key] = len(candidates)
                 source.setdefault("quote", source.get("snippet", ""))
                 source.setdefault("snippet", source.get("quote", ""))
                 source["task_id"] = result.task_id

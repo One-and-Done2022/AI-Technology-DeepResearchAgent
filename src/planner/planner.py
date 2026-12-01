@@ -369,7 +369,8 @@ class Planner:
             description=item.get("description", ""),
             dependencies=list(item.get("dependencies", [])),
             context_keys=list(item.get("context_keys", [])),
-            timeout_seconds=int(item.get("timeout_seconds", 120)),
+            timeout_seconds=(None if "timeout_seconds" in item and item["timeout_seconds"] is None
+                             else int(item.get("timeout_seconds", 120))),
             priority=int(item.get("priority", 1)),
             expected_type=item.get("expected_type", "factual"),
             search_hints=list(item.get("search_hints", [])),

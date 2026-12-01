@@ -140,7 +140,7 @@ def test_evidence_metrics_are_null_when_not_applicable() -> None:
     metrics = ClaimMetrics.evaluate(report)
     assert metrics["citation_entailment"] is None
     assert metrics["unsupported_claim_rate"] is None
-    assert metrics["content_score"] >= 0
+    assert metrics["content_score"] is None  # No reference labels were supplied.
 
 
 def test_partial_global_timeout_is_not_a_success() -> None:

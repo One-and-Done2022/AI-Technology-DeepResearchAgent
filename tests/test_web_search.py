@@ -1,4 +1,5 @@
 import asyncio
+import pytest
 
 from src.tools.web_search import WebSearchTool
 
@@ -139,3 +140,49 @@ def test_arxiv_fallback_prioritizes_domain_terms_over_prompt_verbs(monkeypatch) 
     )
     assert result["search_query_used"].startswith("all:qlora")
     assert result["results"][0]["url"].startswith("https://arxiv.org/")
+
+
+@pytest.fixture
+def bocha_web_response():
+    return {"code": 200, "data": {"webPages": {"value": [
+        {"name": "Detailed source", "url": "https://example.org/detailed",
+         "snippet": "Short preview.", "summary": "Original summary with evidence. " * 20,
+         "datePublished": "2026-01-02T03:04:05Z"},
+        {"name": "Snippet-only source", "url": "https://example.org/preview",
+         "snippet": "The available preview.", "summary": ""},
+        {"name": "Null summary", "url": "https://example.org/null",
+         "snippet": "Fallback preview.", "summary": None, "datePublished": None},
+    ]}}}
+
+
+def test_bocha_preserves_complete_summary_and_original_provider_fields(monkeypatch, bocha_web_response):
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return bocha_web_response
+
+    class Session:
+        def post(self, *args, **kwargs):
+            assert kwargs["json"]["summary"] is True
+            return Response()
+
+    tool = WebSearchTool(backend="bocha", api_key="test-only")
+    monkeypatch.setattr(tool, "_get_session", lambda: Session())
+    result = asyncio.run(tool.execute("question", top_n=3))
+    original = bocha_web_response["data"]["webPages"]["value"]
+    detailed, preview, null_summary = result["results"]
+    assert detailed["snippet"] == detailed["summary"] == original[0]["summary"]
+    assert len(detailed["snippet"]) > 500
+    assert detailed["provider_snippet"] == original[0]["snippet"]
+    assert detailed["datePublished"] == detailed["published_at"] == original[0]["datePublished"]
+    assert preview["snippet"] == original[1]["snippet"]
+    assert null_summary["snippet"] == original[2]["snippet"]
+    assert null_summary["summary"] is None
+    assert null_summary["datePublished"] is None

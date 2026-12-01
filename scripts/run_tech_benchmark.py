@@ -55,6 +55,10 @@ DEFAULT_SYSTEMS = (
 COMPARISONS = (
     ("direct_llm", "search_agent"), ("search_agent", "evidence_agent"),
     ("evidence_agent", "full_stack"), ("direct_llm", "full_stack"),
+    ("evidence_agent", "full_iterresearch"), ("full_iterresearch", "full_stack"),
+    ("full_stack_without_redblue", "full_stack"),
+    ("full_stack_without_compressor", "full_stack"),
+    ("full_stack_without_memory", "full_stack"),
 )
 
 
@@ -410,28 +414,48 @@ def evaluate_records(bench: TechResearchBench, records: list[dict[str, Any]]) ->
     keys = [record["record_key"] for record in records if record.get("record_key")]
     result: dict[str, Any] = {"systems": {}, "paired_comparisons": {},
                               "resume_key_duplicates": len(keys) - len(set(keys))}
+    expected_cases = {str(case["id"]) for case in getattr(bench, "cases", [])}
+    expected_pairs = {(case_id, system) for case_id in expected_cases for system in DEFAULT_SYSTEMS}
+    observed_pairs = [(str(item["case_id"]), item["system"]) for item in records]
+    result["sample_manifest"] = {
+        "expected_case_count": len(expected_cases),
+        "expected_systems": list(DEFAULT_SYSTEMS),
+        "unique_case_system_pairs": len(set(observed_pairs)),
+        "duplicate_case_system_pairs": len(observed_pairs) - len(set(observed_pairs)),
+        "complete_30x4": (
+            len(expected_cases) == 30 and len(observed_pairs) == 120
+            and set(observed_pairs) == expected_pairs
+        ),
+    }
     for system, items in by_system.items():
-        valid_items = [item for item in items if not item.get("error")]
+        valid_items = [item for item in items if not item.get("error") and item["evaluation"]["metrics"]["system_success"] == 1.0]
         judge_content = [
             float(item["report_judge"]["content_score"])
             for item in valid_items
-            if item.get("report_judge") is not None
+            if not item.get("judge_error") and (item.get("report_judge") or {}).get("content_score") is not None
         ]
         rule_content = [
             float(item["evaluation"]["metrics"].get(
                 "content_quality_score", item["evaluation"]["metrics"]["content_score"]
             ))
             for item in valid_items
-            if item["evaluation"]["metrics"].get("content_score") is not None
+            if item["evaluation"]["metrics"].get("content_quality_score", item["evaluation"]["metrics"].get("content_score")) is not None
         ]
-        latency = [float(item["report"].get("runtime_metrics", {}).get("wall_seconds", 0)) for item in items]
+        latency = [float(item["report"].get("runtime_metrics", {}).get("wall_seconds")) for item in items
+                   if item["report"].get("runtime_metrics", {}).get("wall_seconds") is not None]
+        known_costs = [float(item["cost"]["amount"]) for item in items if item.get("cost", {}).get("amount") is not None]
+        known_usage_runs = sum(
+            all(item["report"].get("runtime_metrics", {}).get(key) is not None for key in ("input_tokens", "output_tokens"))
+            for item in items
+        )
         result["systems"][system] = {
+            "attempted": len(items), "completed": len(valid_items), "scored": len(judge_content),
             "runs": len(items), "success_rate": round(sum(
                 item["evaluation"]["metrics"]["system_success"] == 1.0 and not item.get("error")
                 for item in items
             ) / len(items), 4),
             # Keep content_score as the historical Judge alias for compatibility.
-            "content_score": _summary(judge_content or rule_content),
+            "content_score": _summary(judge_content),
             "judge_content_score": _summary(judge_content),
             "rule_content_score": _summary(rule_content),
             "latency_seconds": _summary(latency),
@@ -447,17 +471,20 @@ def evaluate_records(bench: TechResearchBench, records: list[dict[str, Any]]) ->
             },
             "judge_dimensions": {
                 dimension: _summary([float(item["report_judge"][dimension]) for item in valid_items
-                                     if item.get("report_judge") is not None])
+                                     if not item.get("judge_error") and (item.get("report_judge") or {}).get(dimension) is not None])
                 for dimension in ("factual_accuracy", "comprehensiveness", "analysis_quality",
                                   "presentation", "instruction_following")
             },
-            "input_tokens": sum(item["report"].get("runtime_metrics", {}).get("input_tokens", 0) for item in valid_items),
-            "output_tokens": sum(item["report"].get("runtime_metrics", {}).get("output_tokens", 0) for item in valid_items),
-            "tool_calls": sum(item["report"].get("runtime_metrics", {}).get("tool_calls", 0) for item in valid_items),
-            "judge_tokens": sum(item.get("judge_usage", {}).get("total_tokens", 0) for item in valid_items),
-            "average_cost_cny": round(statistics.mean([
-                item["cost"]["amount"] for item in valid_items if item.get("cost", {}).get("amount") is not None
-            ]), 6) if any(item.get("cost", {}).get("amount") is not None for item in valid_items) else None,
+            "input_tokens": sum(item["report"].get("runtime_metrics", {}).get("input_tokens") or 0 for item in items),
+            "output_tokens": sum(item["report"].get("runtime_metrics", {}).get("output_tokens") or 0 for item in items),
+            "tool_calls": sum(item["report"].get("runtime_metrics", {}).get("tool_calls") or 0 for item in items),
+            "judge_tokens": sum((item.get("judge_usage") or {}).get("total_tokens") or 0 for item in items),
+            "known_usage_runs": known_usage_runs,
+            "unknown_usage_runs": len(items) - known_usage_runs,
+            "known_cost_runs": len(known_costs),
+            "unknown_cost_runs": len(items) - len(known_costs),
+            "total_known_cost_cny": round(sum(known_costs), 6) if known_costs else None,
+            "average_cost_cny": round(statistics.mean(known_costs), 6) if known_costs else None,
             "source": {
                 metric: _summary([float(item["evaluation"]["metrics"][metric]) for item in valid_items
                                   if item["evaluation"]["metrics"].get(metric) is not None
@@ -472,7 +499,7 @@ def evaluate_records(bench: TechResearchBench, records: list[dict[str, Any]]) ->
                 float(item["url_reachability"]) for item in valid_items if item.get("url_reachability") is not None
             ])},
             "evidence": {metric: _summary([float(item["external_evidence_metrics"][metric]) for item in valid_items
-                                           if item.get("external_evidence_metrics") is not None])
+                                           if (item.get("external_evidence_metrics") or {}).get(metric) is not None])
                          for metric in (
                              "citation_coverage", "citation_correctness", "citation_completeness",
                              "unsupported_claim_rate", "unsupported_important_claim_rate",
@@ -512,10 +539,15 @@ def evaluate_records(bench: TechResearchBench, records: list[dict[str, Any]]) ->
         common = sorted(
             key for key in set(left_map) & set(right_map)
             if not left_map[key].get("error") and not right_map[key].get("error")
+            and left_map[key]["evaluation"]["metrics"]["system_success"] == 1.0
+            and right_map[key]["evaluation"]["metrics"]["system_success"] == 1.0
         )
-        diffs = [float(right_map[key].get("report_judge", right_map[key]["evaluation"])["content_score"])
-                 - float(left_map[key].get("report_judge", left_map[key]["evaluation"])["content_score"])
-                 for key in common]
+        judged_common = [key for key in common if not left_map[key].get("judge_error") and not right_map[key].get("judge_error")]
+        diffs = [float(right_map[key]["report_judge"]["content_score"])
+                 - float(left_map[key]["report_judge"]["content_score"])
+                 for key in judged_common
+                 if (left_map[key].get("report_judge") or {}).get("content_score") is not None
+                 and (right_map[key].get("report_judge") or {}).get("content_score") is not None]
         if diffs:
             stats = bootstrap_ci_paired(diffs)
             stats["cohens_dz"] = round(paired_cohens_dz(diffs), 4)
@@ -523,9 +555,9 @@ def evaluate_records(bench: TechResearchBench, records: list[dict[str, Any]]) ->
         dimension_diffs = [
             float(right_map[key]["report_judge"]["comprehensiveness"])
             - float(left_map[key]["report_judge"]["comprehensiveness"])
-            for key in common
-            if left_map[key].get("report_judge") is not None
-            and right_map[key].get("report_judge") is not None
+            for key in judged_common
+            if (left_map[key].get("report_judge") or {}).get("comprehensiveness") is not None
+            and (right_map[key].get("report_judge") or {}).get("comprehensiveness") is not None
         ]
         if dimension_diffs:
             dimension_stats = bootstrap_ci_paired(dimension_diffs)
@@ -551,8 +583,8 @@ def evaluate_records(bench: TechResearchBench, records: list[dict[str, Any]]) ->
                 "content_quality_score", left_map[key]["evaluation"]["metrics"]["content_score"]
             ))
             for key in common
-            if left_map[key]["evaluation"]["metrics"].get("content_score") is not None
-            and right_map[key]["evaluation"]["metrics"].get("content_score") is not None
+            if left_map[key]["evaluation"]["metrics"].get("content_quality_score", left_map[key]["evaluation"]["metrics"].get("content_score")) is not None
+            and right_map[key]["evaluation"]["metrics"].get("content_quality_score", right_map[key]["evaluation"]["metrics"].get("content_score")) is not None
         ]
         if rule_content_diffs:
             rule_stats = bootstrap_ci_paired(rule_content_diffs)
@@ -563,8 +595,8 @@ def evaluate_records(bench: TechResearchBench, records: list[dict[str, Any]]) ->
                 float(right_map[key]["external_evidence_metrics"][metric])
                 - float(left_map[key]["external_evidence_metrics"][metric])
                 for key in common
-                if left_map[key].get("external_evidence_metrics") is not None
-                and right_map[key].get("external_evidence_metrics") is not None
+                if (left_map[key].get("external_evidence_metrics") or {}).get(metric) is not None
+                and (right_map[key].get("external_evidence_metrics") or {}).get(metric) is not None
             ]
             if evidence_diffs:
                 evidence_stats = bootstrap_ci_paired(evidence_diffs)
@@ -579,15 +611,15 @@ def render_report(summary: dict[str, Any]) -> str:
         int(round(float(item.get("runs", 0)) * float(item.get("success_rate", 0.0))))
         for item in summary.get("systems", {}).values()
     )
-    is_formal_30x4 = total_runs >= 120
+    is_formal_30x4 = bool(summary.get("sample_manifest", {}).get("complete_30x4"))
     report_title = (
-        "# TechResearchBench-Mini Formal Evaluation Report"
+        "# TechResearchBench-Mini Complete 30×4 Evaluation Report"
         if is_formal_30x4
         else "# TechResearchBench-Mini Calibration Evaluation Report"
     )
     report_note = (
         f"> 当前汇总包含 {total_runs} 条系统记录，其中 {successful_runs} 条成功完成；"
-        "这是 30 题 × 4 系统的正式冻结协议结果。"
+        "已核对完整 30 题 × 4 系统记录集合；覆盖完整不代表质量达标，协议仍以运行清单为准。"
         if is_formal_30x4
         else f"> 当前汇总包含 {total_runs} 条系统记录；用于接口和指标校准，不等同于正式 30 题 benchmark。"
     )
@@ -601,10 +633,13 @@ def render_report(summary: dict[str, Any]) -> str:
         if not item:
             continue
         cost = item.get("average_cost_cny")
+        judge_mean = item.get("judge_content_score", item.get("content_score", {})).get("mean")
+        rule_mean = item.get("rule_content_score", {}).get("mean")
+        judge_display = f"{judge_mean:.2f}" if judge_mean is not None else "N/A"
+        rule_display = f"{rule_mean:.2f}" if rule_mean is not None else "N/A"
         lines.append(
             f"| {system} | {item['runs']} | {item['success_rate']:.1%} | "
-            f"{item.get('judge_content_score', item['content_score']).get('mean', 0):.2f} | "
-            f"{item.get('rule_content_score', {}).get('mean', 0):.2f} | "
+            f"{judge_display} | {rule_display} | "
             f"{item['latency_seconds'].get('p95', 0):.2f}s | "
             f"{item.get('judge_tokens', 0)} | {cost if cost is not None else 'N/A'} |"
         )

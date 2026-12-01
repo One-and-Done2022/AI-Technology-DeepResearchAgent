@@ -16,6 +16,9 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+import json
+from pathlib import Path
+from dataclasses import asdict
 from typing import Any, Callable
 
 from .schemas import (
@@ -212,7 +215,7 @@ class Orchestrator:
         """
         try:
             memory_ctx = self._build_memory_context()
-            self._dag = self.planner.generate_plan(
+            self._dag = await asyncio.to_thread(self.planner.generate_plan,
                 self._query,
                 memory_ctx,
                 max_tasks=self._config.max_plan_tasks,
@@ -269,15 +272,19 @@ class Orchestrator:
 
                     # 准备上下文：先执行依赖任务的结果
                     context = self._build_task_context(subtask)
+                    context['general_domain'] = getattr(self, 'general_domain', False)
 
                     # 获取 Agent
                     agent = await self.agent_pool.get_agent(subtask.task_type)
                     try:
                         # 设置单任务超时
-                        result = await asyncio.wait_for(
-                            agent.run(subtask, context),
-                            timeout=subtask.timeout_seconds,
-                        )
+                        if subtask.timeout_seconds is None:
+                            result = await agent.run(subtask, context)
+                        else:
+                            result = await asyncio.wait_for(
+                                agent.run(subtask, context),
+                                timeout=subtask.timeout_seconds,
+                            )
                     except asyncio.TimeoutError:
                         result = AgentResult(
                             task_id=task_id,
@@ -331,6 +338,14 @@ class Orchestrator:
             self._runtime_state[f"result:{r.task_id}"] = r
 
         self._all_results.extend(self._results)
+        if getattr(self, 'snapshot_dir', None):
+            path = Path(self.snapshot_dir)
+            path.mkdir(parents=True, exist_ok=True)
+            (path / 'worker_results.json').write_text(
+                json.dumps([asdict(item) for item in self._all_results], ensure_ascii=False,
+                           indent=2, default=lambda value: getattr(value, 'value', str(value))),
+                encoding='utf-8',
+            )
 
         success_count = sum(1 for r in self._results if r.status == AgentStatus.SUCCESS)
         total_count = len(self._results)
@@ -387,7 +402,7 @@ class Orchestrator:
             task_id="synthesize_final",
             task_type=TaskType.ANALYZE,  # 使用 ANALYZE 类型，实际由 SummarizerAgent 处理
             description="Synthesize all sub-task results into a final research report.",
-            timeout_seconds=300,
+            timeout_seconds=self._config.global_timeout_seconds if self._config.global_timeout_seconds is not None else None,
         )
 
         synthesis_results = self._all_results or self._results
@@ -395,6 +410,9 @@ class Orchestrator:
             "query": self._query,
             "results": synthesis_results,
             "research_workspace": self.research_workspace.compact_context(),
+            "snapshot_dir": getattr(self, 'snapshot_dir', None),
+            "general_domain": getattr(self, 'general_domain', False),
+            "compression_target_ratio": self._config.compression_target_ratio,
         }
 
         if self.shared_memory is not None and self._config.enable_shared_memory:
@@ -429,10 +447,13 @@ class Orchestrator:
             agent.evidence_pipeline = self.evidence_pipeline
 
         try:
-            result = await asyncio.wait_for(
-                agent.run(synth_task, context),
-                timeout=synth_task.timeout_seconds,
-            )
+            if synth_task.timeout_seconds is None:
+                result = await agent.run(synth_task, context)
+            else:
+                result = await asyncio.wait_for(
+                    agent.run(synth_task, context),
+                    timeout=synth_task.timeout_seconds,
+                )
         except asyncio.TimeoutError:
             result = AgentResult(
                 task_id="synthesize_final",
@@ -477,7 +498,7 @@ class Orchestrator:
                         "query": self._query,
                         "sources": final_report.sources,
                     })
-                audit = self.red_blue_auditor.audit(**audit_kwargs)
+                audit = await asyncio.to_thread(self.red_blue_auditor.audit, **audit_kwargs)
                 final_report.content = audit.content
                 final_report.claims = audit.claims
                 final_report.runtime_metrics.update(audit.metrics())
@@ -485,7 +506,8 @@ class Orchestrator:
                     issue.to_dict() for issue in audit.issues
                 ]
             final_report.runtime_metrics.update(self._runtime_state.get("memory_metrics", {}))
-            final_report.runtime_metrics.update(self._runtime_state.get("compression_metrics", {}))
+            for key, value in self._runtime_state.get("compression_metrics", {}).items():
+                final_report.runtime_metrics.setdefault(key, value)
 
         print("[Synthesize] ✓ 报告合成完成")
         return OrchestratorState.FINALIZING
@@ -536,7 +558,7 @@ class Orchestrator:
         print(f"[Replan] Round {self._replan_count}/{self._config.max_replan_rounds}. Failed tasks: {[t.task_id for t in failed_tasks]}")
 
         try:
-            new_dag = self.planner.replan(
+            new_dag = await asyncio.to_thread(self.planner.replan,
                 query=self._query,
                 failed_tasks=failed_tasks,
                 existing_results=self._results,
@@ -600,6 +622,8 @@ class Orchestrator:
 
     def _is_global_timeout(self) -> bool:
         """检查是否超过全局超时。"""
+        if self._config.global_timeout_seconds is None:
+            return False
         elapsed = time.monotonic() - self._start_time
         return elapsed > self._config.global_timeout_seconds
 
