@@ -39,9 +39,9 @@ class ClaimMetrics:
         }
 
     @staticmethod
-    def topic_coverage(content: str, expected_topics: list[str]) -> float:
+    def topic_coverage(content: str, expected_topics: list[str]) -> float | None:
         if not expected_topics:
-            return 1.0
+            return None
         lowered = content.lower()
         covered = 0
         for topic in expected_topics:
@@ -51,9 +51,9 @@ class ClaimMetrics:
         return covered / len(expected_topics)
 
     @staticmethod
-    def reference_claim_recall(content: str, required_claims: list[str]) -> float:
+    def reference_claim_recall(content: str, required_claims: list[str]) -> float | None:
         if not required_claims:
-            return 1.0
+            return None
         # Compare each reference claim with the best matching sentence rather
         # than with the whole report.  Whole-document overlap is length
         # biased: a long, otherwise correct report can receive zero recall
@@ -118,12 +118,12 @@ class ClaimMetrics:
         total = len(verifiable)
         if not total:
             return {
-                "citation_coverage": 0.0,
-                "citation_entailment": 0.0,
-                "unsupported_claim_rate": 1.0,
-                "contradicted_claim_rate": 0.0,
-                "citation_completeness": 0.0,
-                "unsupported_important_claim_rate": 0.0,
+                "citation_coverage": None,
+                "citation_entailment": None,
+                "unsupported_claim_rate": None,
+                "contradicted_claim_rate": None,
+                "citation_completeness": None,
+                "unsupported_important_claim_rate": None,
             }
         cited = [claim for claim in verifiable if claim.get("citations")]
         supported = sum(claim.get("verification_status") == "supported" for claim in cited)
@@ -138,12 +138,12 @@ class ClaimMetrics:
         )
         return {
             "citation_coverage": len(cited) / total,
-            "citation_entailment": (supported + 0.5 * partial) / len(cited) if cited else 0.0,
+            "citation_entailment": (supported + 0.5 * partial) / len(cited) if cited else None,
             "unsupported_claim_rate": unsupported / total,
             "contradicted_claim_rate": contradicted / total,
             "citation_completeness": len(cited) / total,
             "unsupported_important_claim_rate": (
-                unsupported_important / len(important) if important else 0.0
+                unsupported_important / len(important) if important else None
             ),
         }
 
@@ -201,12 +201,16 @@ class ClaimMetrics:
         # Content quality must not reward a faster report.  Efficiency is
         # reported separately so that a latency improvement cannot be
         # mistaken for a factual or coverage improvement.
-        metrics["content_quality_score"] = 10.0 * (
-            0.40 * float(metrics["reference_claim_recall"] or 0.0)
-            + 0.35 * float(metrics["topic_coverage"] or 0.0)
-            + 0.15 * float(metrics["abstention_accuracy"] or 0.0)
-            + 0.10 * float(metrics["system_success"] or 0.0)
-        )
+        # A fixed-weight composite is comparable only when its reference
+        # labels exist. Missing labels are neither a correct answer nor zero.
+        metrics["content_quality_score"] = None
+        if metrics["reference_claim_recall"] is not None and metrics["topic_coverage"] is not None:
+            metrics["content_quality_score"] = 10.0 * (
+                0.40 * float(metrics["reference_claim_recall"])
+                + 0.35 * float(metrics["topic_coverage"])
+                + 0.15 * float(metrics["abstention_accuracy"] or 0.0)
+                + 0.10 * float(metrics["system_success"] or 0.0)
+            )
         # Keep the historical name for consumers written before the split.
         metrics["content_score"] = metrics["content_quality_score"]
         return {

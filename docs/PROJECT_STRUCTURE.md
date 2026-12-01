@@ -2,6 +2,8 @@
 
 本文对应 AI Technology DeepResearch Agent。仓库保留单题运行、夜间预检、四系统主 benchmark、三份 YAML 配置和一套领域评测。
 
+新手先读 [BEGINNER_GUIDE.md](BEGINNER_GUIDE.md)。最终指标与图表数据源见 [results.md](../results.md)，历史实测见 [EXPERIMENT_RESULTS.md](EXPERIMENT_RESULTS.md)，三组实验归档见 [outputs/README.md](../outputs/README.md)。
+
 ## 顶层目录
 
 ```text
@@ -10,7 +12,9 @@ deepresearch-agent/
 │   ├── default.yaml         # 真实 API 默认配置
 │   ├── benchmark.yaml       # 外部 API 可复现实验配置
 │   └── smoke.yaml           # 本地 vLLM + Mock 工具冒烟配置
-├── docs/                    # 架构、STAR 和简历材料
+├── docs/                    # 架构、评测、三张图与interview面试材料
+├── outputs/                 # 三组实测原始产物及清理清单（Git忽略）
+├── results.md               # 最终指标表，绘图唯一数据源
 ├── evaluation/              # TechResearchBench 与自动评分
 ├── scripts/                 # 用户运行入口
 ├── src/                     # 产品源码
@@ -167,7 +171,7 @@ ARXIV_READER_BACKEND=openalex
 - `BROWSER_TIMEOUT`：网页读取超时；
 - `LANGSMITH_*`：开启执行追踪。
 
-## 两份 YAML 的使用方式
+## YAML 的使用方式
 
 真实 API：
 

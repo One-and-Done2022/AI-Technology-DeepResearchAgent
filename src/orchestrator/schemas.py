@@ -83,7 +83,7 @@ class SubTask:
     description: str
     dependencies: list[str] = field(default_factory=list)
     context_keys: list[str] = field(default_factory=list)
-    timeout_seconds: int = 300
+    timeout_seconds: int | None = 300
     priority: int = 1
     expected_type: str = "factual"  # factual | analytical | comparative | temporal
     search_hints: list[str] = field(default_factory=list)
@@ -150,7 +150,7 @@ class RunConfig:
         max_replan_rounds: 最大重规划轮数。
     """
     max_concurrent: int = 5
-    global_timeout_seconds: int = 600
+    global_timeout_seconds: int | None = 600
     max_replan_rounds: int = 3
     max_plan_tasks: int = 8
     enable_iterative_research: bool = True

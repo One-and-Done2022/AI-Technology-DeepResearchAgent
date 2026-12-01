@@ -51,14 +51,39 @@ def _make_source(url: str, title: str, quote: str, metadata: dict[str, Any]) -> 
     )
 
 
+def merge_source_records(previous: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """Keep a retrieved body over a search snippet for the same source."""
+    def priority(source: dict[str, Any]) -> tuple[bool, int]:
+        quote = str(source.get("quote") or source.get("snippet") or "").strip()
+        body = source.get("metadata", {}).get("tool") in {"browser", "github_reader"}
+        return bool(quote) and body, len(quote)
+
+    preferred, fallback = (candidate, previous) if priority(candidate) > priority(previous) else (previous, candidate)
+    merged = {**fallback, **preferred}
+    merged["metadata"] = {**fallback.get("metadata", {}), **preferred.get("metadata", {})}
+    if not merged.get("title") or merged["title"] == merged.get("url"):
+        merged["title"] = fallback.get("title") or merged.get("url", "")
+    merged["source_id"] = previous.get("source_id", "")
+    merged["quote"] = preferred.get("quote") or preferred.get("snippet", "")
+    merged["snippet"] = merged["quote"]
+    merged["quality_score"] = max(float(previous.get("quality_score", 0)), float(candidate.get("quality_score", 0)))
+    if merged.get("source_type", "unknown") == "unknown":
+        merged["source_type"] = fallback.get("source_type", "unknown")
+    # The content changed, so the source schema must regenerate its hash.
+    merged["content_hash"] = ""
+    return merged
+
+
 def normalize_sources(trajectory: Iterable[dict[str, Any]]) -> list[Source]:
     candidates: list[Source] = []
     for step in trajectory:
-        if step.get("role") != "tool":
+        if step.get("role") != "tool" or step.get("error"):
             continue
         name = str(step.get("name", ""))
         result = step.get("result")
         args = step.get("arguments") or {}
+        if isinstance(result, dict) and result.get("error"):
+            continue
 
         if name == "web_search" and isinstance(result, dict):
             for item in result.get("results", []):
@@ -105,27 +130,75 @@ def normalize_sources(trajectory: Iterable[dict[str, Any]]) -> list[Source]:
                 )
             )
         elif name == "browser" and isinstance(result, str):
+            if not result.strip() or result.lstrip().startswith(("[Browser Error]", "[Browser Warning]")):
+                continue
             url = str(args.get("url", ""))
             candidates.append(
-                _make_source(url, url, result[:4000], {"tool": name})
+                _make_source(url, url, result, {"tool": name})
             )
 
     unique: list[Source] = []
-    seen: set[str] = set()
+    positions: dict[str, int] = {}
     for source in candidates:
         key = source.url or source.content_hash
-        if not key or key in seen:
+        if not key:
             continue
-        seen.add(key)
+        if key in positions:
+            index = positions[key]
+            unique[index] = Source.from_dict(merge_source_records(unique[index].to_dict(), source.to_dict()))
+            continue
+        positions[key] = len(unique)
         source.source_id = f"S{len(unique) + 1}"
         unique.append(source)
     return unique
 
 
+def _expand_markdown_tables(text: str) -> str:
+    """Turn table cells into facts with row/column labels and local citations."""
+    lines = text.splitlines()
+    expanded: list[str] = []
+    headers: list[str] | None = None
+
+    def cells(line: str) -> list[str]:
+        return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+
+    def separator(line: str) -> bool:
+        parts = cells(line)
+        return len(parts) >= 2 and all(re.fullmatch(r":?-{2,}:?", cell) for cell in parts)
+
+    for index, line in enumerate(lines):
+        if "|" not in line:
+            headers = None
+            expanded.append(line)
+            continue
+        if index + 1 < len(lines) and separator(lines[index + 1]):
+            headers = cells(line)
+            continue
+        if separator(line):
+            continue
+        if headers:
+            row = cells(line)
+            if len(row) != len(headers):
+                expanded.append(line)
+                continue
+            source_columns = [i for i, label in enumerate(headers) if label.lower() in {"来源", "引用", "source", "sources", "citation", "citations"}]
+            row_citations = " ".join(f"[{sid}]" for i in source_columns for sid in _CITATION_RE.findall(row[i]))
+            for column in range(1, len(row)):
+                if column in source_columns or not row[column]:
+                    continue
+                fact = f"{headers[0]}：{row[0]}，{headers[column]}：{row[column]}"
+                if row_citations:
+                    fact += " " + row_citations
+                expanded.append(fact)
+        else:
+            expanded.append(line)
+    return "\n".join(expanded)
+
+
 def extract_claims(text: str, sources: list[Source]) -> list[Claim]:
     source_ids = {source.source_id for source in sources}
     claims: list[Claim] = []
-    for sentence in _SENTENCE_SPLIT_RE.split(text):
+    for sentence in _SENTENCE_SPLIT_RE.split(_expand_markdown_tables(text)):
         # Markdown structure and table scaffolding are not atomic claims.
         # Keeping them out prevents headings and separators from inflating
         # unsupported-claim denominators.

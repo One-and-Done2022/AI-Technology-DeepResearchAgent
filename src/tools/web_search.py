@@ -533,7 +533,11 @@ class WebSearchTool(BaseWebSearchTool):
             results.append({
                 "title": item.get("name", ""),
                 "url": item.get("url", ""),
-                "snippet": item.get("snippet", ""),
+                "snippet": item.get("summary") or item.get("snippet") or "",
+                "provider_snippet": item.get("snippet", ""),
+                "summary": item.get("summary", ""),
+                "datePublished": item.get("datePublished", ""),
+                "published_at": item.get("datePublished") or "",
             })
 
         # 结构 B: /v1/ai-search → data.messages[] content 里含引用
